@@ -1,10 +1,11 @@
 name: Retry creating the free Oracle server
 
-# Runs every 5 minutes (GitHub may delay it a little) until the server exists,
-# then switches itself off.
+# Each run keeps asking Oracle every 90 seconds for up to ~5.5 hours.
+# A new run is scheduled every 30 minutes, so there is always one going
+# (extra ones just wait their turn). Once the server exists, it switches itself off.
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -18,7 +19,7 @@ concurrency:
 jobs:
   try:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 350
     env:
       OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
       OCI_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
@@ -64,19 +65,26 @@ jobs:
           AD=$(oci iam availability-domain list -c "$T" --query 'data[0].name' --raw-output)
           SUBNET=$(oci network subnet list -c "$T" --all --display-name "public subnet-actual-vcn" --query 'data[0].id' --raw-output)
           img() { oci compute image list -c "$T" --all --operating-system "Canonical Ubuntu" --operating-system-version "24.04" --shape "$1" --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output; }
-          for s in A1 MICRO; do
-            if [ "$s" = A1 ]; then
-              args=(--shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$(img VM.Standard.A1.Flex)")
-            else
-              args=(--shape VM.Standard.E2.1.Micro --image-id "$(img VM.Standard.E2.1.Micro)")
-            fi
-            if oci compute instance launch -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
-                --assign-public-ip true --display-name actual-budget --ssh-authorized-keys-file ~/server.pub \
-                "${args[@]}" > launch.json 2> launch.err; then
-              echo "SUCCESS: server created with shape $s"
-              gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/disable"
-              exit 0
-            fi
-            echo "$s not available: $(grep -o '"message": "[^"]*' launch.err | head -1 | cut -c13-120)"
+          IMG_A1=$(img VM.Standard.A1.Flex); IMG_MICRO=$(img VM.Standard.E2.1.Micro)
+          end=$((SECONDS + 330*60))
+          n=0
+          while [ $SECONDS -lt $end ]; do
+            n=$((n+1)); echo "--- Try $n at $(date -u +%H:%M) UTC"
+            for s in A1 MICRO; do
+              if [ "$s" = A1 ]; then
+                args=(--shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$IMG_A1")
+              else
+                args=(--shape VM.Standard.E2.1.Micro --image-id "$IMG_MICRO")
+              fi
+              if oci compute instance launch -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
+                  --assign-public-ip true --display-name actual-budget --ssh-authorized-keys-file ~/server.pub \
+                  "${args[@]}" > launch.json 2> launch.err; then
+                echo "SUCCESS: server created with shape $s"
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/disable"
+                exit 0
+              fi
+              echo "$s not available: $(grep -o '"message": "[^"]*' launch.err | head -1 | cut -c13-120)"
+            done
+            sleep 90
           done
-          echo "No capacity this time. Will try again in about 5 minutes."
+          echo "No capacity during this run. The next scheduled run carries on."
