@@ -34,9 +34,18 @@ jobs:
           printf '%s\n' "$OCI_KEY" | tr -d '\r' > ~/.oci/key.pem
           chmod 600 ~/.oci/key.pem
           # OCI_CONFIG is the "Configuration file preview" pasted from Oracle.
-          # Its key_file line is a placeholder, so swap it for the real path.
-          printf '%s\n' "$OCI_CONFIG" | tr -d '\r' | grep -v '^key_file' > ~/.oci/config
-          echo "key_file=$HOME/.oci/key.pem" >> ~/.oci/config
+          # Oracle's Copy button can squash it onto one line, so pick out the
+          # three IDs wherever they are and rebuild a clean file.
+          cfg=$(printf '%s' "$OCI_CONFIG" | tr '\r\n\t' '   ')
+          U=$(grep -o 'user=ocid1\.user\.[^ ]*' <<<"$cfg" | head -1 | cut -d= -f2)
+          F=$(grep -oE 'fingerprint=([0-9a-f]{2}:){15}[0-9a-f]{2}' <<<"$cfg" | head -1 | cut -d= -f2)
+          T=$(grep -o 'tenancy=ocid1\.tenancy\.[^ ]*' <<<"$cfg" | head -1 | cut -d= -f2)
+          [ -n "$U" ] || echo "OCI_CONFIG: user ID not found"
+          [ -n "$F" ] || echo "OCI_CONFIG: fingerprint not found"
+          [ -n "$T" ] || echo "OCI_CONFIG: tenancy ID not found"
+          [ -n "$U" ] && [ -n "$F" ] && [ -n "$T" ] || exit 1
+          grep -q 'BEGIN' ~/.oci/key.pem || { echo "OCI_PRIVATE_KEY does not look like a .pem key"; exit 1; }
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=eu-paris-1\nkey_file=%s\n' "$U" "$F" "$T" "$HOME/.oci/key.pem" > ~/.oci/config
           chmod 600 ~/.oci/config
           oci setup repair-file-permissions --file ~/.oci/config >/dev/null 2>&1 || true
           printf '%s\n' "$SSH_PUBLIC_KEY" | tr -d '\r' > ~/server.pub
