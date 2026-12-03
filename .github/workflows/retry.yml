@@ -1,8 +1,8 @@
 name: Retry creating the free Oracle server
 
 # Each run keeps asking Oracle every 90 seconds for up to ~5.5 hours.
-# A new run is scheduled every 30 minutes, so there is always one going
-# (extra ones just wait their turn). Once the server exists, it switches itself off.
+# When a run ends with no capacity it starts the next run itself; the
+# 30-minute schedule is only a backup (extra runs just wait their turn). Once the server exists, it switches itself off.
 on:
   schedule:
     - cron: "*/30 * * * *"
@@ -91,4 +91,8 @@ jobs:
             done
             sleep 90
           done
-          echo "No capacity during this run. The next scheduled run carries on."
+          echo "No capacity during this run. Starting the next run now."
+          # GitHub's 30-minute schedule is unreliable on new repos, so each run
+          # starts the next one itself. Only this no-capacity path does it, so
+          # a run that crashes (bad key, Oracle error) never loops.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/dispatches" -f ref="$GITHUB_REF_NAME"
