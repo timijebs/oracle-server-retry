@@ -10,6 +10,7 @@ on:
 
 permissions:
   actions: write   # lets the job switch this workflow off once the server exists
+  issues: write    # lets the job open a "Server created" issue, which emails you
   contents: read
 
 concurrency:
@@ -80,6 +81,9 @@ jobs:
                   --assign-public-ip true --display-name actual-budget --ssh-authorized-keys-file ~/server.pub \
                   "${args[@]}" > launch.json 2> launch.err; then
                 echo "SUCCESS: server created with shape $s"
+                gh api -X POST "repos/$GITHUB_REPOSITORY/issues" \
+                  -f title="Server created ($s)" \
+                  -f body="@timijebs Oracle created the free server 'actual-budget' (shape $s) at $(date -u '+%Y-%m-%d %H:%M') UTC. This workflow has switched itself off. Next step: DuckDNS + setup script." || true
                 gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/disable"
                 exit 0
               fi
