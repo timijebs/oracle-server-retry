@@ -1,4 +1,4 @@
-name: Retry creating the free Oracle server
+name: Retry creating the free Oracle A1 server
 
 # Each run keeps asking Oracle every 90 seconds for up to ~5.5 hours.
 # When a run ends with no capacity it starts the next run itself; the
@@ -56,7 +56,7 @@ jobs:
         run: |
           set -u
           T=$(sed -n 's/^tenancy=//p' ~/.oci/config | tr -d ' ')
-          existing=$(oci compute instance list -c "$T" --display-name actual-budget --all \
+          existing=$(oci compute instance list -c "$T" --display-name actual-budget-a1 --all \
             --query "length(data[?\"lifecycle-state\"!='TERMINATED'])" --raw-output)
           if [ "${existing:-0}" != "0" ]; then
             echo "Server already exists. Switching this workflow off."
@@ -66,24 +66,20 @@ jobs:
           AD=$(oci iam availability-domain list -c "$T" --query 'data[0].name' --raw-output)
           SUBNET=$(oci network subnet list -c "$T" --all --display-name "public subnet-actual-vcn" --query 'data[0].id' --raw-output)
           img() { oci compute image list -c "$T" --all --operating-system "Canonical Ubuntu" --operating-system-version "24.04" --shape "$1" --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output; }
-          IMG_A1=$(img VM.Standard.A1.Flex); IMG_MICRO=$(img VM.Standard.E2.1.Micro)
+          IMG_A1=$(img VM.Standard.A1.Flex)
           end=$((SECONDS + 330*60))
           n=0
           while [ $SECONDS -lt $end ]; do
             n=$((n+1)); echo "--- Try $n at $(date -u +%H:%M) UTC"
-            for s in A1 MICRO; do
-              if [ "$s" = A1 ]; then
-                args=(--shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$IMG_A1")
-              else
-                args=(--shape VM.Standard.E2.1.Micro --image-id "$IMG_MICRO")
-              fi
+            for s in A1; do
+              args=(--shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$IMG_A1")
               if oci compute instance launch -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
-                  --assign-public-ip true --display-name actual-budget --ssh-authorized-keys-file ~/server.pub \
+                  --assign-public-ip true --display-name actual-budget-a1 --ssh-authorized-keys-file ~/server.pub \
                   "${args[@]}" > launch.json 2> launch.err; then
                 echo "SUCCESS: server created with shape $s"
                 gh api -X POST "repos/$GITHUB_REPOSITORY/issues" \
-                  -f title="Server created ($s)" \
-                  -f body="@timijebs Oracle created the free server 'actual-budget' (shape $s) at $(date -u '+%Y-%m-%d %H:%M') UTC. This workflow has switched itself off. Next step: DuckDNS + setup script." || true
+                  -f title="A1 server created" \
+                  -f body="@timijebs Oracle created the free A1 server 'actual-budget-a1' (shape $s) at $(date -u '+%Y-%m-%d %H:%M') UTC. This workflow has switched itself off. Next step: move GuapWise from the micro to this server." || true
                 gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/disable"
                 exit 0
               fi
