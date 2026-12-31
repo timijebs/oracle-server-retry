@@ -1,15 +1,18 @@
-name: Retry creating the free Oracle A1 server
+name: Retry creating the free Oracle servers
 
-# Each run keeps asking Oracle every 90 seconds for up to ~5.5 hours.
-# When a run ends with no capacity it starts the next run itself; the
-# 30-minute schedule is only a backup (extra runs just wait their turn). Once the server exists, it switches itself off.
+# Looks for two always-free servers: an A1 (actual-budget-a1) and a second
+# micro (guapwise-shared). Finding one does not stop the search for the other.
+# Each run keeps asking Oracle, turn by turn, for up to ~5.5 hours. When a run
+# ends and something is still missing it starts the next run itself; the
+# 30-minute schedule is only a backup (extra runs just wait their turn). Once
+# both servers exist, it switches itself off.
 on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch: {}
 
 permissions:
-  actions: write   # lets the job switch this workflow off once the server exists
+  actions: write   # lets the job switch this workflow off once both servers exist
   issues: write    # lets the job open a "Server created" issue, which emails you
   contents: read
 
@@ -52,43 +55,97 @@ jobs:
           oci setup repair-file-permissions --file ~/.oci/config >/dev/null 2>&1 || true
           printf '%s\n' "$SSH_PUBLIC_KEY" | tr -d '\r' > ~/server.pub
 
-      - name: Try to create the server
+      - name: Try to create the servers
         run: |
           set -u
           T=$(sed -n 's/^tenancy=//p' ~/.oci/config | tr -d ' ')
-          existing=$(oci compute instance list -c "$T" --display-name actual-budget-a1 --all \
-            --query "length(data[?\"lifecycle-state\"!='TERMINATED'])" --raw-output)
-          if [ "${existing:-0}" != "0" ]; then
-            echo "Server already exists. Switching this workflow off."
+
+          # How many machines there are, by name or by shape. Prints nothing
+          # when Oracle does not answer, so that a machine is never made twice.
+          count() {
+            local list
+            list=$(oci compute instance list -c "$T" --all 2>/dev/null) || return 0
+            [ -n "$list" ] || list='{"data": []}'
+            jq --arg key "$1" --arg value "$2" \
+              '[.data[] | select(.["lifecycle-state"] | IN("TERMINATED", "TERMINATING") | not) | select(.[$key] == $value)] | length' <<<"$list"
+          }
+
+          # Is this search over? A1: one machine. MICRO: one next to
+          # "actual-budget", and never more than the two that are always free.
+          # yes, no, or unknown.
+          is_found() {
+            local named micros
+            named=$(count display-name "${NAME[$1]}")
+            [ -n "$named" ] || { echo unknown; return; }
+            [ "$named" = 0 ] || { echo yes; return; }
+            if [ "$1" = MICRO ]; then
+              micros=$(count shape VM.Standard.E2.1.Micro)
+              [ -n "$micros" ] || { echo unknown; return; }
+              [ "$micros" -lt 2 ] || { echo yes; return; }
+            fi
+            echo no
+          }
+
+          declare -A NAME=([A1]=actual-budget-a1 [MICRO]=guapwise-shared)
+          declare -A NEXT=(
+            [A1]="Next step: move GuapWise from the micro to this server."
+            [MICRO]="Next step: set it up as the server for free laptop and phone sync. It is not the one with your own budget."
+          )
+          left=()
+          for s in A1 MICRO; do
+            found=$(is_found "$s")
+            echo "$s (${NAME[$s]}): already there? $found"
+            [ "$found" = yes ] || left+=("$s")
+          done
+
+          switch_off() {
+            echo "Both servers exist. Switching this workflow off."
             gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/disable"
             exit 0
-          fi
+          }
+          [ ${#left[@]} -gt 0 ] || switch_off
+
           AD=$(oci iam availability-domain list -c "$T" --query 'data[0].name' --raw-output)
           SUBNET=$(oci network subnet list -c "$T" --all --display-name "public subnet-actual-vcn" --query 'data[0].id' --raw-output)
           img() { oci compute image list -c "$T" --all --operating-system "Canonical Ubuntu" --operating-system-version "24.04" --shape "$1" --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output; }
           IMG_A1=$(img VM.Standard.A1.Flex)
-          end=$((SECONDS + 330*60))
+          IMG_MICRO=$(img VM.Standard.E2.1.Micro)
+
+          end=$((SECONDS + ${MINUTES:-330}*60))
           n=0
           while [ $SECONDS -lt $end ]; do
-            n=$((n+1)); echo "--- Try $n at $(date -u +%H:%M) UTC"
-            for s in A1; do
-              args=(--shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$IMG_A1")
-              if oci compute instance launch -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
-                  --assign-public-ip true --display-name actual-budget-a1 --ssh-authorized-keys-file ~/server.pub \
-                  "${args[@]}" > launch.json 2> launch.err; then
-                echo "SUCCESS: server created with shape $s"
-                gh api -X POST "repos/$GITHUB_REPOSITORY/issues" \
-                  -f title="A1 server created" \
-                  -f body="@timijebs Oracle created the free A1 server 'actual-budget-a1' (shape $s) at $(date -u '+%Y-%m-%d %H:%M') UTC. This workflow has switched itself off. Next step: move GuapWise from the micro to this server." || true
-                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/disable"
-                exit 0
+            n=$((n+1)); echo "--- Try $n at $(date -u +%H:%M) UTC, looking for: ${left[*]}"
+            still=()
+            for s in "${left[@]}"; do
+              case $(is_found "$s") in
+                yes) echo "${NAME[$s]} exists."; continue ;;
+                unknown) echo "$s: Oracle did not say what is there, not trying now."; still+=("$s"); continue ;;
+              esac
+              # Only the two shapes that are always free
+              if [ "$s" = A1 ]; then
+                args=(--shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$IMG_A1")
+              else
+                args=(--shape VM.Standard.E2.1.Micro --image-id "$IMG_MICRO")
               fi
-              echo "$s not available: $(grep -o '"message": "[^"]*' launch.err | head -1 | cut -c13-120)"
+              if oci compute instance launch -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
+                  --assign-public-ip true --display-name "${NAME[$s]}" --ssh-authorized-keys-file ~/server.pub \
+                  "${args[@]}" > launch.json 2> launch.err; then
+                echo "SUCCESS: server ${NAME[$s]} created"
+                gh api -X POST "repos/$GITHUB_REPOSITORY/issues" \
+                  -f title="$s server created: ${NAME[$s]}" \
+                  -f body="@timijebs Oracle created the free $s server '${NAME[$s]}' at $(date -u '+%Y-%m-%d %H:%M') UTC. ${NEXT[$s]} The search for the other one goes on until it is found too." || true
+              else
+                echo "$s not available: $(grep -o '"message": "[^"]*' launch.err | head -1 | cut -c13-120)"
+                still+=("$s")
+              fi
+              sleep "${PAUSE:-45}"
             done
-            sleep 90
+            left=("${still[@]}")
+            [ ${#left[@]} -gt 0 ] || switch_off
+            sleep "${PAUSE:-45}"
           done
-          echo "No capacity during this run. Starting the next run now."
+          echo "Not everything found during this run. Starting the next run now."
           # GitHub's 30-minute schedule is unreliable on new repos, so each run
-          # starts the next one itself. Only this no-capacity path does it, so
-          # a run that crashes (bad key, Oracle error) never loops.
+          # starts the next one itself. Only this path does it, so a run that
+          # crashes (bad key, Oracle error) never loops.
           gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/retry.yml/dispatches" -f ref="$GITHUB_REF_NAME"
