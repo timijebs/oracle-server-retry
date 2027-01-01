@@ -122,25 +122,40 @@ jobs:
                 unknown) echo "$s: Oracle did not say what is there, not trying now."; still+=("$s"); sleep "${PAUSE:-120}"; continue ;;
               esac
               # Only the two shapes that are always free
+              # The A1 is asked for at the full always-free size first
+              # (2 OCPUs, 12 GB), then at half of it (1 OCPU, 6 GB). Only one
+              # A1 is ever made (is_found), so the total never passes the free
+              # 2 OCPUs / 12 GB.
               if [ "$s" = A1 ]; then
-                args=(--shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$IMG_A1")
+                sizes=('{"ocpus":2,"memoryInGBs":12}' '{"ocpus":1,"memoryInGBs":6}')
               else
-                args=(--shape VM.Standard.E2.1.Micro --image-id "$IMG_MICRO")
+                sizes=('')
               fi
               # --no-retry: by itself the tool repeats a refused request many
               # times, and Oracle then turns down the other search with "Too
               # many requests"
-              if oci compute instance launch --no-retry -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
-                  --assign-public-ip true --display-name "${NAME[$s]}" --ssh-authorized-keys-file ~/server.pub \
-                  "${args[@]}" > launch.json 2> launch.err; then
-                echo "SUCCESS: server ${NAME[$s]} created"
-                gh api -X POST "repos/$GITHUB_REPOSITORY/issues" \
-                  -f title="$s server created: ${NAME[$s]}" \
-                  -f body="@timijebs Oracle created the free $s server '${NAME[$s]}' at $(date -u '+%Y-%m-%d %H:%M') UTC. ${NEXT[$s]} The search for the other one goes on until it is found too." || true
-              else
-                echo "$s not available: $(grep -o '"message": "[^"]*' launch.err | head -1 | cut -c13-120)"
-                still+=("$s")
-              fi
+              made=no
+              for size in "${sizes[@]}"; do
+                if [ "$s" = A1 ]; then
+                  args=(--shape VM.Standard.A1.Flex --shape-config "$size" --image-id "$IMG_A1")
+                else
+                  args=(--shape VM.Standard.E2.1.Micro --image-id "$IMG_MICRO")
+                fi
+                if oci compute instance launch --no-retry -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
+                    --assign-public-ip true --display-name "${NAME[$s]}" --ssh-authorized-keys-file ~/server.pub \
+                    "${args[@]}" > launch.json 2> launch.err; then
+                  made=yes
+                  echo "SUCCESS: server ${NAME[$s]} created ${size}"
+                  gh api -X POST "repos/$GITHUB_REPOSITORY/issues" \
+                    -f title="$s server created: ${NAME[$s]}" \
+                    -f body="@timijebs Oracle created the free $s server '${NAME[$s]}' ${size} at $(date -u '+%Y-%m-%d %H:%M') UTC. ${NEXT[$s]} The search for the other one goes on until it is found too." || true
+                  break
+                else
+                  echo "$s ${size} not available: $(grep -o '"message": "[^"]*' launch.err | head -1 | cut -c13-120)"
+                  sleep 10
+                fi
+              done
+              [ "$made" = yes ] || still+=("$s")
               sleep "${PAUSE:-120}"
             done
             left=("${still[@]}")
