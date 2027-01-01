@@ -119,7 +119,7 @@ jobs:
             for s in "${left[@]}"; do
               case $(is_found "$s") in
                 yes) echo "${NAME[$s]} exists."; continue ;;
-                unknown) echo "$s: Oracle did not say what is there, not trying now."; still+=("$s"); continue ;;
+                unknown) echo "$s: Oracle did not say what is there, not trying now."; still+=("$s"); sleep "${PAUSE:-120}"; continue ;;
               esac
               # Only the two shapes that are always free
               if [ "$s" = A1 ]; then
@@ -127,7 +127,10 @@ jobs:
               else
                 args=(--shape VM.Standard.E2.1.Micro --image-id "$IMG_MICRO")
               fi
-              if oci compute instance launch -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
+              # --no-retry: by itself the tool repeats a refused request many
+              # times, and Oracle then turns down the other search with "Too
+              # many requests"
+              if oci compute instance launch --no-retry -c "$T" --availability-domain "$AD" --subnet-id "$SUBNET" \
                   --assign-public-ip true --display-name "${NAME[$s]}" --ssh-authorized-keys-file ~/server.pub \
                   "${args[@]}" > launch.json 2> launch.err; then
                 echo "SUCCESS: server ${NAME[$s]} created"
@@ -138,11 +141,10 @@ jobs:
                 echo "$s not available: $(grep -o '"message": "[^"]*' launch.err | head -1 | cut -c13-120)"
                 still+=("$s")
               fi
-              sleep "${PAUSE:-45}"
+              sleep "${PAUSE:-120}"
             done
             left=("${still[@]}")
             [ ${#left[@]} -gt 0 ] || switch_off
-            sleep "${PAUSE:-45}"
           done
           echo "Not everything found during this run. Starting the next run now."
           # GitHub's 30-minute schedule is unreliable on new repos, so each run
